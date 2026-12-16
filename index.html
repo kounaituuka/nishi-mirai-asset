@@ -667,82 +667,167 @@ const DEFAULT_PRESETS = [
 ];
 
 // --- クラス（グループ）管理 ---
-let classes = JSON.parse(localStorage.getItem('sm_classes') || '[]');
 let currentClassId = null;
-function saveClasses(){ localStorage.setItem('sm_classes', JSON.stringify(classes)); }
-function findClassByCode(code){ return classes.find(c=>c.code===code.trim()); }
+let currentClassName = '';
+let currentClassCode = '';
 
-// --- 先生データ（クラスごと・全生徒で共有） ---
-function teacherStateKey(){ return 'sm_teacher_state_' + (currentClassId||'default'); }
-function loadTeacherState(){
-  const raw = localStorage.getItem(teacherStateKey());
-  if(!raw) return null;
-  try{ return JSON.parse(raw); }catch(e){ return null; }
+// --- 共通ヘルパー ---
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function enc(s){return encodeURIComponent(s);}
+function tsOf(v){ if(!v) return -1; const t=new Date(v).getTime(); return isNaN(t)?-1:t; }
+function isTeacher(){ return !!currentUser && currentUser.role==='teacher'; }
+
+// --- Supabase 同期 ---
+// 先生データ(class_state): クラス単位で全員共有。先生だけが書き込み、生徒は5秒ごとに取得
+// 生徒データ(student_state): 生徒ごと。売買のたびに保存し、どの端末でログインしても同じ状態になる
+let lastTeacherStamp = null;
+let lastStudentStamp = null;
+let teacherStateLoaded = false;   // 読み込み成功前に保存して上書きしないためのガード
+let studentStateLoaded = false;
+let studentSavePending = 0;
+let teacherSaveChain = Promise.resolve();
+let tradeBusy = false;
+let syncTimer = null, syncBusy = false;
+
+async function dbLoadClassState(){
+  const rows = await supaFetch('class_state?class_id=eq.'+enc(currentClassId)+'&select=state,updated_at');
+  return rows && rows.length ? rows[0] : null;
+}
+async function dbLoadStudentState(userId){
+  const rows = await supaFetch('student_state?class_id=eq.'+enc(currentClassId)+'&user_id=eq.'+enc(userId)+'&select=state,updated_at');
+  return rows && rows.length ? rows[0] : null;
 }
 
 function saveTeacherState(){
+  if(!isTeacher() || !currentClassId || !teacherStateLoaded) return Promise.resolve();
+  const stamp = new Date().toISOString();
   const state = {
-    stocks: stocks.map(s=>({...s})),
-    presets,
+    stocks: stocks.map(s=>{ const {_avgCost,...rest}=s; return JSON.parse(JSON.stringify(rest)); }),
+    presets: JSON.parse(JSON.stringify(presets)),
     marketOpen,
-    eventLog: eventLog.slice(0,50),
-    rankImpacts,
-    rankAssign
+    eventLog: JSON.parse(JSON.stringify(eventLog.slice(0,50))),
+    rankImpacts: [...rankImpacts],
+    rankAssign: [...rankAssign]
   };
-  localStorage.setItem(teacherStateKey(), JSON.stringify(state));
+  const classId = currentClassId;
+  teacherSaveChain = teacherSaveChain.then(async()=>{
+    try{
+      await supaFetch('class_state?on_conflict=class_id','POST',{class_id:classId,state,updated_at:stamp});
+      lastTeacherStamp = stamp;
+    }catch(e){ showToast('保存エラー: '+e.message); }
+  });
+  return teacherSaveChain;
 }
-
-// --- 生徒データ（クラスごと・ログインユーザーごと個別） ---
-function studentKey(userId){ return 'sm_student_'+(currentClassId||'default')+'_'+userId; }
-function loadStudentState(userId){
-  const raw = localStorage.getItem(studentKey(userId));
-  if(!raw) return null;
-  try{ return JSON.parse(raw); }catch(e){ return null; }
-}
-function saveStudentState(){
-  if(!currentUser || currentUser.role!=='student') return;
-  const state = { cash, holdings };
-  localStorage.setItem(studentKey(currentUser.id), JSON.stringify(state));
-}
-
-function initTeacherState(){
-  const saved = loadTeacherState();
-  if(saved){
-    stocks = (saved.stocks||[]).map((s,i)=>{
-      const base = PALETTE[i%PALETTE.length];
-      return {...base,...s, history: s.history||[{t:now2(),v:s.price}]};
+async function saveStudentState(){
+  if(!currentUser || currentUser.role!=='student' || !studentStateLoaded) return;
+  const stamp = new Date().toISOString();
+  studentSavePending++;
+  try{
+    await supaFetch('student_state?on_conflict=class_id,user_id','POST',{
+      class_id:currentClassId, user_id:currentUser.id,
+      state:{cash,holdings,avgCost}, updated_at:stamp
     });
-    presets = saved.presets || [...DEFAULT_PRESETS];
-    marketOpen = saved.marketOpen ?? true;
-    eventLog = saved.eventLog || [];
-    rankImpacts = saved.rankImpacts || stocks.map((_,i)=>i===0?20:i===1?10:i===2?0:i===3?-10:-20);
-    rankAssign = saved.rankAssign || stocks.map((_,i)=>i);
+    lastStudentStamp = stamp;
+  } finally { studentSavePending--; }
+}
+
+function setDefaultTeacherState(){
+  stocks = DEFAULT_STOCKS.map(c=>({...c,price:100,prev:100,history:[{t:now2(),v:100}]}));
+  presets = [...DEFAULT_PRESETS];
+  marketOpen = true;
+  eventLog = [];
+  rankImpacts = [20,10,0,-10,-20];
+  rankAssign = [0,1,2,3,4];
+}
+function applyTeacherState(saved){
+  stocks = (saved.stocks||[]).map((s,i)=>{
+    const base = PALETTE[i%PALETTE.length];
+    return {...base,...s, history: s.history||[{t:now2(),v:s.price}]};
+  });
+  presets = saved.presets || [...DEFAULT_PRESETS];
+  marketOpen = saved.marketOpen ?? true;
+  eventLog = saved.eventLog || [];
+  rankImpacts = saved.rankImpacts || stocks.map((_,i)=>i===0?20:i===1?10:i===2?0:i===3?-10:-20);
+  rankAssign = saved.rankAssign || stocks.map((_,i)=>i);
+  Object.keys(holdings).forEach(k=>{ if(parseInt(k)>=stocks.length){ delete holdings[k]; delete avgCost[k]; } });
+}
+function applyStudentState(st){
+  st = st || {};
+  cash = st.cash ?? 10000;
+  holdings = st.holdings ?? {};
+  avgCost = st.avgCost ?? {};
+  Object.keys(holdings).forEach(k=>{ if(parseInt(k)>=stocks.length){ delete holdings[k]; delete avgCost[k]; } });
+}
+
+async function loadTeacherStateFromRemote(){
+  const row = await dbLoadClassState();
+  if(row){
+    applyTeacherState(row.state||{});
+    lastTeacherStamp = row.updated_at;
+    teacherStateLoaded = true;
   } else {
-    stocks = DEFAULT_STOCKS.map(c=>({...c,price:100,prev:100,history:[],_avgCost:0}));
-    stocks.forEach(s=>{s.prev=s.price;s.history.push({t:now2(),v:s.price});});
-    presets = [...DEFAULT_PRESETS];
-    marketOpen = true;
-    eventLog = [];
-    rankImpacts = [20,10,0,-10,-20];
-    rankAssign = [0,1,2,3,4];
+    setDefaultTeacherState();
+    lastTeacherStamp = null;
+    teacherStateLoaded = true;
+    if(isTeacher()) await saveTeacherState();   // 先生の初回ログイン時に初期データを作成
   }
 }
-function initStudentState(userId){
-  const saved = loadStudentState(userId);
-  if(saved){
-    cash = saved.cash ?? 10000;
-    holdings = saved.holdings ?? {};
-    Object.keys(holdings).forEach(k=>{ if(parseInt(k)>=stocks.length) delete holdings[k]; });
-  } else {
-    cash = 10000;
-    holdings = {};
-  }
+async function loadStudentStateFromRemote(){
+  const row = await dbLoadStudentState(currentUser.id);
+  if(row){ applyStudentState(row.state); lastStudentStamp = row.updated_at; }
+  else { applyStudentState(null); lastStudentStamp = null; }
+  studentStateLoaded = true;
 }
+
+// 売買の直前に最新の価格・市場状態・自分の所持金を取り直す（別端末の操作と食い違わないように）
+async function refreshBeforeTrade(){
+  if(!currentUser || currentUser.role!=='student') return;
+  const [c,r] = await Promise.all([dbLoadClassState(), dbLoadStudentState(currentUser.id)]);
+  if(c){ applyTeacherState(c.state||{}); lastTeacherStamp = c.updated_at; }
+  if(r){ applyStudentState(r.state); lastStudentStamp = r.updated_at; }
+}
+
+// 生徒側：定期的にサーバーの最新状態を取得して画面に反映
+async function syncPoll(){
+  if(syncBusy || tradeBusy || !currentUser || isTeacher() || document.hidden) return;
+  syncBusy = true;
+  try{
+    const [c,r] = await Promise.all([dbLoadClassState(), dbLoadStudentState(currentUser.id)]);
+    const prevLen = stocks.length;
+    let changed = false;
+    if(c && tsOf(c.updated_at)!==tsOf(lastTeacherStamp)){
+      applyTeacherState(c.state||{}); lastTeacherStamp = c.updated_at; changed = true;
+    }
+    if(r && !studentSavePending && !tradeBusy && tsOf(r.updated_at)!==tsOf(lastStudentStamp)){
+      applyStudentState(r.state); lastStudentStamp = r.updated_at; changed = true;
+    }
+    if(changed) onRemoteChanged(prevLen);
+    else if(activeTab==='ranking') renderStudentRanking();
+  }catch(e){ /* 一時的な通信エラーは無視して次回に再試行 */ }
+  finally{ syncBusy = false; }
+}
+function onRemoteChanged(prevLen){
+  document.getElementById('market-banner').classList.toggle('visible',!marketOpen);
+  document.getElementById('logo-dot').className='logo-dot'+(marketOpen?'':' closed');
+  if(prevLen!==stocks.length){
+    rebuildChartVisible();
+    if(priceChart){ priceChart.destroy(); priceChart=null; }
+    document.getElementById('chart-filter').innerHTML='';
+  }
+  if(role==='student') renderCurrentTab();
+}
+function startSync(){
+  stopSync();
+  if(currentUser && !isTeacher()) syncTimer = setInterval(syncPoll, 5000);
+}
+function stopSync(){ if(syncTimer){ clearInterval(syncTimer); syncTimer=null; } }
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden){ syncPoll(); svPoll(); } });
 
 let stocks = [];
 let presets = [];
 let cash = 10000;
 let holdings = {};
+let avgCost = {};
 let eventLog = [];
 let role = 'student';
 let activeTab = 'market';
@@ -752,7 +837,7 @@ let chartVisibleIdx = new Set();
 let rankImpacts = [20,10,0,-10,-20];
 let rankAssign = [0,1,2,3,4];
 
-initTeacherState();
+setDefaultTeacherState();
 
 function now2(){return new Date().toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'})}
 function wen(n){return Math.round(n).toLocaleString()+' WEN'}
@@ -799,7 +884,6 @@ function renderCurrentTab(){
   else if(activeTab==='chart'){renderChart();renderClassCoinRanking();}
   else if(activeTab==='portfolio')renderPortfolio();
   else if(activeTab==='ranking')renderStudentRanking();
-  saveTeacherState();
 }
 
 function calcTotal(){let t=cash;Object.entries(holdings).forEach(([i,q])=>t+=stocks[parseInt(i)].price*q);return t;}
@@ -838,20 +922,33 @@ function renderStocks(){
   });
   renderMetrics();
 }
-function trade(idx,dir){
+async function trade(idx,dir){
+  if(tradeBusy) return;
   if(!marketOpen){showToast('市場は閉鎖中です');return;}
   const qty=parseInt(document.getElementById('qty-'+idx)?.value||1);
   if(isNaN(qty)||qty<1){showToast('数量を入力してください');return;}
-  const s=stocks[idx];
-  if(dir===1){
-    const cost=s.price*qty;if(cost>cash){showToast('スクールマネーが足りません');return;}
-    cash-=cost;const ph=holdings[idx]||0;
-    s._avgCost=((s._avgCost||s.price)*ph+s.price*qty)/(ph+qty);
-    holdings[idx]=ph+qty;showToast(`${s.name}を ${qty}クラスコイン 購入しました`);
-  }else{
-    const held=holdings[idx]||0;if(held<qty){showToast('クラスコインが足りません');return;}
-    cash+=s.price*qty;holdings[idx]=held-qty;showToast(`${s.name}を ${qty}クラスコイン 売却しました`);
-  }
+  tradeBusy=true;
+  try{
+    await refreshBeforeTrade();
+    if(!marketOpen){showToast('市場は閉鎖中です');renderStocks();renderBulk();return;}
+    const s=stocks[idx];
+    if(!s){showToast('クラス情報が更新されました。もう一度お試しください');renderStocks();renderBulk();return;}
+    if(dir===1){
+      const cost=s.price*qty;if(cost>cash){showToast('スクールマネーが足りません');renderStocks();renderBulk();return;}
+      cash-=cost;const ph=holdings[idx]||0;
+      avgCost[idx]=((avgCost[idx]||s.price)*ph+s.price*qty)/(ph+qty);
+      holdings[idx]=ph+qty;
+    }else{
+      const held=holdings[idx]||0;if(held<qty){showToast('クラスコインが足りません');renderStocks();renderBulk();return;}
+      cash+=s.price*qty;holdings[idx]=held-qty;
+      if(holdings[idx]<=0){delete holdings[idx];delete avgCost[idx];}
+    }
+    await saveStudentState();
+    showToast(dir===1?`${s.name}を ${qty}クラスコイン 購入しました`:`${s.name}を ${qty}クラスコイン 売却しました`);
+  }catch(e){
+    showToast('通信エラー: '+e.message);
+    try{ await loadStudentStateFromRemote(); }catch(_){}
+  }finally{ tradeBusy=false; }
   renderStocks();renderBulk();
 }
 
@@ -874,25 +971,35 @@ function updateBulkSummary(){
   stocks.forEach((_,i)=>{if(document.getElementById('bcheck-'+i)?.checked){const q=parseInt(document.getElementById('bqty-'+i)?.value||1);if(q>0){cost+=stocks[i].price*q;count++;}}});
   document.getElementById('bulk-summary').textContent=count?`選択 ${count}種 — 購入合計 ${cost.toLocaleString()} WEN`:'';
 }
-function bulkTrade(dir){
+async function bulkTrade(dir){
+  if(tradeBusy) return;
   if(!marketOpen){showToast('市場は閉鎖中です');return;}
+  tradeBusy=true;
   let done=0,failed=[];
-  stocks.forEach((s,i)=>{
-    if(!document.getElementById('bcheck-'+i)?.checked)return;
-    const qty=parseInt(document.getElementById('bqty-'+i)?.value||1);
-    if(isNaN(qty)||qty<1)return;
-    if(dir===1){
-      const cost=s.price*qty;if(cost>cash){failed.push(s.name);return;}
-      cash-=cost;const ph=holdings[i]||0;s._avgCost=((s._avgCost||s.price)*ph+s.price*qty)/(ph+qty);
-      holdings[i]=ph+qty;done++;
-    }else{
-      const held=holdings[i]||0;if(held<qty){failed.push(s.name);return;}
-      cash+=s.price*qty;holdings[i]=held-qty;done++;
-    }
-  });
-  if(!done&&!failed.length){showToast('クラスを選択してください');return;}
-  showToast(`${done}種類を${dir===1?'購入':'売却'}しました`+(failed.length?` (${failed.join('・')}は失敗)`:''));
-  saveStudentState();
+  try{
+    await refreshBeforeTrade();
+    if(!marketOpen){showToast('市場は閉鎖中です');renderStocks();renderBulk();return;}
+    stocks.forEach((s,i)=>{
+      if(!document.getElementById('bcheck-'+i)?.checked)return;
+      const qty=parseInt(document.getElementById('bqty-'+i)?.value||1);
+      if(isNaN(qty)||qty<1)return;
+      if(dir===1){
+        const cost=s.price*qty;if(cost>cash){failed.push(s.name);return;}
+        cash-=cost;const ph=holdings[i]||0;avgCost[i]=((avgCost[i]||s.price)*ph+s.price*qty)/(ph+qty);
+        holdings[i]=ph+qty;done++;
+      }else{
+        const held=holdings[i]||0;if(held<qty){failed.push(s.name);return;}
+        cash+=s.price*qty;holdings[i]=held-qty;done++;
+        if(holdings[i]<=0){delete holdings[i];delete avgCost[i];}
+      }
+    });
+    if(!done&&!failed.length){showToast('クラスを選択してください');return;}
+    if(done) await saveStudentState();
+    showToast(`${done}種類を${dir===1?'購入':'売却'}しました`+(failed.length?` (${failed.join('・')}は失敗)`:''));
+  }catch(e){
+    showToast('通信エラー: '+e.message);
+    try{ await loadStudentStateFromRemote(); }catch(_){}
+  }finally{ tradeBusy=false; }
   renderStocks();renderBulk();
 }
 
@@ -938,7 +1045,7 @@ function renderPortfolio(){
   const entries=Object.entries(holdings).filter(([,q])=>q>0);
   if(!entries.length){el.innerHTML='<div class="empty-state">保有クラスコインなし<br><span style="font-size:12px;margin-top:6px;display:block">「市場」タブで購入しましょう</span></div>';return;}
   el.innerHTML=entries.map(([i,q])=>{
-    const s=stocks[parseInt(i)],val=s.price*q,pnl=(s.price-(s._avgCost||s.price))*q;
+    const s=stocks[parseInt(i)],val=s.price*q,pnl=(s.price-(avgCost[i]||s.price))*q;
     return `<div class="portfolio-row">
       <div class="stock-badge" style="background:${s.color};color:${s.text};width:36px;height:36px;border-radius:8px;font-size:12px">${s.symbol}</div>
       <div style="flex:1"><div style="font-size:14px;font-weight:500">${s.name}</div>
@@ -974,17 +1081,22 @@ function renderClassCoinRanking(){
 }
 
 // ===== 生徒資産ランキング =====
-function renderStudentRanking(){
+async function renderStudentRanking(){
   const el=document.getElementById('student-ranking-list');
   if(!el)return;
-  // 同クラスの生徒一覧を取得
-  const classStudents=users.filter(u=>u.classId===currentClassId && u.role==='student');
-  if(!classStudents.length){
+  let studs,states;
+  try{
+    [studs,states]=await Promise.all([
+      supaFetch('market_users?class_id=eq.'+enc(currentClassId)+'&role=eq.student&select=id,nickname,class_id'),
+      supaFetch('student_state?class_id=eq.'+enc(currentClassId)+'&select=user_id,state')
+    ]);
+  }catch(e){ if(!el.innerHTML.trim()) el.innerHTML='<div class="empty-state">通信エラー</div>'; return; }
+  if(!studs||!studs.length){
     el.innerHTML='<div class="empty-state">まだ生徒が登録されていません</div>';return;
   }
-  // 各生徒の総資産を計算
-  const entries=classStudents.map(u=>{
-    const saved=loadStudentState(u.id);
+  const stMap={};(states||[]).forEach(r=>{stMap[r.user_id]=r.state;});
+  const entries=studs.map(u=>{
+    const saved=stMap[u.id];
     let total=10000;
     if(saved){
       total=saved.cash??10000;
@@ -993,7 +1105,7 @@ function renderStudentRanking(){
         if(s)total+=s.price*q;
       });
     }
-    return {nickname:u.nickname||u.id, total, isMe:currentUser&&u.id===currentUser.id&&u.classId===currentUser.classId};
+    return {nickname:u.nickname||u.id, total, isMe:currentUser&&u.id===currentUser.id};
   }).sort((a,b)=>b.total-a.total).slice(0,10);
   const max=entries[0]?.total||1;
   const medals=['🥇','🥈','🥉'];
@@ -1004,7 +1116,7 @@ function renderStudentRanking(){
     return `<div class="rank-row" style="${meStyle}">
       <div class="rank-num" style="font-size:${rank<3?'22':'16'}px">${rank<3?medals[rank]:rank+1}</div>
       <div style="flex:1;min-width:0">
-        <div style="font-size:14px;font-weight:${e.isMe?'700':'500'};color:${e.isMe?'var(--accent)':'var(--text)'}">${e.nickname}${e.isMe?' (あなた)':''}</div>
+        <div style="font-size:14px;font-weight:${e.isMe?'700':'500'};color:${e.isMe?'var(--accent)':'var(--text)'}">${esc(e.nickname)}${e.isMe?' (あなた)':''}</div>
         <div class="rank-bar-track" style="margin-top:6px"><div class="rank-bar-fill" style="width:${w}%;background:${e.isMe?'var(--accent)':'#888'}"></div></div>
       </div>
       <div style="text-align:right;flex-shrink:0">
@@ -1029,7 +1141,7 @@ function applyClassEdit(){
     const sym=document.getElementById('csym-'+i)?.value.trim();
     if(n)s.name=n;if(sym)s.symbol=sym;
   });
-  refreshAll();showToast('クラス名を更新しました');
+  saveTeacherState();refreshAll();showToast('クラス名を更新しました');
 }
 function addClass(){
   const name=document.getElementById('new-class-name').value.trim();
@@ -1043,7 +1155,7 @@ function addClass(){
   rankAssign.push(stocks.length-1);
   document.getElementById('new-class-name').value='';
   document.getElementById('new-class-sym').value='';
-  refreshAll();showToast(`「${name}」を追加しました`);
+  saveTeacherState();refreshAll();showToast(`「${name}」を追加しました`);
 }
 function deleteClass(idx){
   if(stocks.length<=1){showToast('クラスは最低1つ必要です');return;}
@@ -1062,7 +1174,7 @@ function deleteClass(idx){
   rankImpacts=rankImpacts.slice(0,stocks.length);
   rankAssign=stocks.map((_,i)=>i);
   if(priceChart){priceChart.destroy();priceChart=null;}
-  refreshAll();showToast(`「${name}」を削除しました`);
+  saveTeacherState();refreshAll();showToast(`「${name}」を削除しました`);
 }
 function refreshAll(){
   renderClassEditor();renderEvClassSelect();renderRankAssignRows();renderRankImpactGrid();renderPresetSelects();
@@ -1149,7 +1261,7 @@ function renderRankImpactGrid(){
     <div class="rank-impact-row">
       <span class="rank-impact-label">${rankLabel(i)}</span>
       <input class="rank-impact-input" type="number" id="ri-${i}" value="${rankImpacts[i]??0}" step="10"
-        oninput="rankImpacts[${i}]=parseInt(this.value)||0">
+        oninput="rankImpacts[${i}]=parseInt(this.value)||0" onchange="saveTeacherState()">
       <span style="font-size:12px;color:var(--text3)">WEN</span>
     </div>`).join('');
 }
@@ -1158,7 +1270,7 @@ function renderRankAssignRows(){
   document.getElementById('rank-assign-rows').innerHTML=Array.from({length:n},(_,rank)=>`
     <div class="rank-assign-row">
       <span class="rank-assign-label">${rankLabel(rank)}</span>
-      <select class="rank-assign-select" id="ra-${rank}" onchange="rankAssign[${rank}]=parseInt(this.value)">
+      <select class="rank-assign-select" id="ra-${rank}" onchange="rankAssign[${rank}]=parseInt(this.value);saveTeacherState()">
         ${stocks.map((s,i)=>`<option value="${i}" ${(rankAssign[rank]??rank)===i?'selected':''}>${s.name}</option>`).join('')}
       </select>
     </div>`).join('');
@@ -1219,12 +1331,10 @@ renderStocks();
 renderBulk();
 
 // ===== AUTH SYSTEM =====
-let users = JSON.parse(localStorage.getItem('sm_users') || '[]');
 let currentUser = null;
 let loginRole = 'student';
 let registerRole = 'student';
 
-function saveUsers(){ localStorage.setItem('sm_users', JSON.stringify(users)); }
 
 function showLogin(){
   document.getElementById('register-screen').classList.remove('visible');
@@ -1340,8 +1450,8 @@ async function doLogin(){
     document.getElementById('login-pw-err').classList.add('visible');
     return;
   }
-  currentClassId = cls.id;
-  loginSuccess({id:user.id, pw:user.pw, role:user.role, nickname:user.nickname, classId:cls.id});
+  currentClassId = cls.id; currentClassName = cls.name; currentClassCode = cls.code;
+  await loginSuccess({id:user.id, pw:user.pw, role:user.role, nickname:user.nickname, classId:cls.id});
 }
 
 async function doRegister(){
@@ -1433,7 +1543,8 @@ async function doRegister(){
     try{ await dbSaveClass(targetClass); }catch(e){ showToast('クラス作成エラー: '+e.message); return; }
   }
 
-  const exists = await dbCheckMarketUserExists(id, registerRole, targetClass.id);
+  let exists;
+  try{ exists = await dbCheckMarketUserExists(id, registerRole, targetClass.id); }catch(e){ showToast('通信エラー: '+e.message); return; }
   if(exists){
     document.getElementById('reg-id').classList.add('err');
     document.getElementById('reg-id-err').textContent='このIDは既に使われています';
@@ -1443,25 +1554,32 @@ async function doRegister(){
 
   const newUser={id,pw,role:registerRole,classId:targetClass.id,nickname};
   try{ await dbSaveMarketUser(newUser); }catch(e){ showToast('登録エラー: '+e.message); return; }
-  currentClassId = targetClass.id;
-  loginSuccess(newUser);
+  currentClassId = targetClass.id; currentClassName = targetClass.name; currentClassCode = targetClass.code;
+  await loginSuccess(newUser);
   showToast(registerRole==='teacher'
     ? `クラス「${targetClass.name}」を作成してログインしました`
     : 'アカウントを作成してログインしました');
 }
 
-function loginSuccess(user){
+async function loginSuccess(user){
   currentUser = user;
   hideAuthScreens();
-  initTeacherState();
-  if(user.role==='student') initStudentState(user.id);
+  teacherStateLoaded = false; studentStateLoaded = false;
+  cash = 10000; holdings = {}; avgCost = {};
+  try{
+    await loadTeacherStateFromRemote();
+    if(user.role==='student') await loadStudentStateFromRemote();
+  }catch(e){
+    showToast('データの読み込みに失敗しました: '+e.message);
+    doLogout();
+    return;
+  }
   rebuildChartVisible();
   if(priceChart){ priceChart.destroy(); priceChart=null; }
   document.getElementById('chart-filter').innerHTML='';
   const displayName = user.nickname || user.id;
   const initial = displayName.charAt(0).toUpperCase();
-  const cls = classes.find(c=>c.id===currentClassId);
-  const clsLabel = cls ? `[${cls.name}] ` : '';
+  const clsLabel = currentClassName ? `[${currentClassName}] ` : '';
   document.getElementById('user-avatar').textContent = initial;
   document.getElementById('user-name-disp').textContent = clsLabel + displayName + (user.role==='teacher' ? ' (先生)' : '');
   document.getElementById('user-badge').classList.add('visible');
@@ -1477,13 +1595,17 @@ function loginSuccess(user){
   }
   document.getElementById('market-banner').classList.toggle('visible',!marketOpen);
   document.getElementById('logo-dot').className='logo-dot'+(marketOpen?'':' closed');
+  startSync();
 }
 
 function doLogout(){
-  saveStudentState();
+  stopSync();
   currentUser=null;
-  currentClassId=null;
-  cash=10000; holdings={};
+  currentClassId=null; currentClassName=''; currentClassCode='';
+  teacherStateLoaded=false; studentStateLoaded=false;
+  setDefaultTeacherState();
+  cash=10000; holdings={}; avgCost={};
+  document.getElementById('market-banner').classList.remove('visible');
   document.getElementById('user-badge').classList.remove('visible');
   document.getElementById('role-toggle-wrap').style.display='none';
   document.getElementById('login-id').value='';
@@ -1493,34 +1615,50 @@ function doLogout(){
 }
 
 // ===== 共有アンケートシステム =====
-// 共有ストレージ（クラスを跨いで全員が読み書きできる）
-function svUsers(){ return JSON.parse(localStorage.getItem('sm_sv_users')||'[]'); }
-function svSaveUsers(u){ localStorage.setItem('sm_sv_users', JSON.stringify(u)); }
-function svSurveys(){ return JSON.parse(localStorage.getItem('sm_sv_surveys')||'[]'); }
-function svSaveSurveys(s){ localStorage.setItem('sm_sv_surveys', JSON.stringify(s)); }
-function svRespKey(svId, uid){ return `sm_sv_resp_${svId}_${uid}`; }
-function svSaveResp(svId, myClassName, chosenOption){
-  localStorage.setItem(svRespKey(svId, svCurrentUser.id), JSON.stringify({
-    userId: svCurrentUser.id, myClassName, chosenOption, ts: new Date().toISOString()
-  }));
+// アンケート用ユーザー・アンケート・回答はすべてSupabaseに保存（端末をまたいで共有）
+async function svFindUser(id, role){
+  const rows = await supaFetch('survey_users?id=eq.'+enc(id)+'&role=eq.'+enc(role));
+  return rows && rows.length ? rows[0] : null;
 }
-function svLoadMyResp(svId){
-  if(!svCurrentUser) return null;
-  try{ return JSON.parse(localStorage.getItem(svRespKey(svId, svCurrentUser.id))||'null'); }catch(e){ return null; }
+async function svInsertUser(u){
+  await supaFetch('survey_users','POST',{
+    id:u.id, role:u.role, pw:u.pw, nickname:u.nickname,
+    my_class_name:u.myClassName||'', class_code:u.classCode||''
+  });
 }
-function svLoadAllResp(svId){
-  const prefix = `sm_sv_resp_${svId}_`, out = [];
-  for(let i=0;i<localStorage.length;i++){
-    const k=localStorage.key(i);
-    if(k&&k.startsWith(prefix)) try{ const r=JSON.parse(localStorage.getItem(k)); if(r)out.push(r); }catch(e){}
-  }
-  return out;
+function svRowToUser(r){
+  return {id:r.id, pw:r.pw, role:r.role, nickname:r.nickname, myClassName:r.my_class_name||'', classCode:r.class_code||''};
 }
-function svDeleteAllResp(svId){
-  const prefix=`sm_sv_resp_${svId}_`, keys=[];
-  for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(k&&k.startsWith(prefix))keys.push(k); }
-  keys.forEach(k=>localStorage.removeItem(k));
+function svDateLabel(sv){
+  const v = sv.created_at || sv.createdAt;
+  if(!v) return '';
+  const d = new Date(v);
+  if(isNaN(d.getTime())) return String(v);
+  return d.toLocaleString('ja-JP',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
 }
+function svPickActive(surveys){
+  const code = (svCurrentUser && svCurrentUser.classCode) || '';
+  return surveys.find(s=>{
+    if(!s.active) return false;
+    const tc = s.target_codes || s.targetCodes || [];
+    if(!tc.length) return true;
+    return tc.includes(code);
+  });
+}
+let svRenderedKey = null, svPollTimer = null;
+async function svPoll(){
+  if(!svCurrentUser || document.hidden) return;
+  try{
+    if(svCurrentUser.role==='student'){
+      const a = svPickActive(await svSurveysRemote());
+      if((a?a.id:'none') !== svRenderedKey) svRenderStudent();   // 先生が新しいアンケートを配信したら自動表示
+    } else {
+      svRenderSurveyList();                                       // 先生側は集計を自動更新
+    }
+  }catch(e){}
+}
+function svStartPoll(){ svStopPoll(); svPollTimer = setInterval(svPoll, 10000); }
+function svStopPoll(){ if(svPollTimer){ clearInterval(svPollTimer); svPollTimer=null; } }
 
 // ── 画面遷移 ──
 let svCurrentUser = null;
@@ -1573,7 +1711,7 @@ function svSelectRegRole(r){
       DEFAULT_STOCKS.map(s=>`<option value="${s.name}">${s.name}</option>`).join('');
   }
 }
-function svDoLogin(){
+async function svDoLogin(){
   ['sv-login-id','sv-login-pw'].forEach(id=>document.getElementById(id).classList.remove('err'));
   ['sv-login-id-err','sv-login-pw-err'].forEach(id=>document.getElementById(id).classList.remove('visible'));
   const id=document.getElementById('sv-login-id').value.trim();
@@ -1583,8 +1721,9 @@ function svDoLogin(){
     document.getElementById('sv-login-id-err').classList.add('visible');
     return;
   }
-  const users=svUsers();
-  const user=users.find(u=>u.id===id&&u.pw===pw&&u.role===svLoginRole);
+  let row;
+  try{ row=await svFindUser(id,svLoginRole); }catch(e){ showToast('通信エラー: '+e.message); return; }
+  const user=(row&&row.pw===pw)?svRowToUser(row):null;
   if(!user){
     document.getElementById('sv-login-pw').classList.add('err');
     document.getElementById('sv-login-pw-err').classList.add('visible');
@@ -1592,7 +1731,7 @@ function svDoLogin(){
   }
   svLoginSuccess(user);
 }
-function svDoRegister(){
+async function svDoRegister(){
   ['sv-reg-id','sv-reg-nickname','sv-reg-pw','sv-reg-pw2','sv-reg-myclass'].forEach(id=>{
     const el=document.getElementById(id); if(el) el.classList.remove('err');
   });
@@ -1612,16 +1751,16 @@ function svDoRegister(){
   if(pw.length<6){ document.getElementById('sv-reg-pw').classList.add('err'); document.getElementById('sv-reg-pw-err').classList.add('visible'); ok=false; }
   if(pw!==pw2){ document.getElementById('sv-reg-pw2').classList.add('err'); document.getElementById('sv-reg-pw2-err').classList.add('visible'); ok=false; }
   if(!ok) return;
-  const users=svUsers();
-  if(users.find(u=>u.id===id&&u.role===svRegRole)){
+  let dup;
+  try{ dup=await svFindUser(id,svRegRole); }catch(e){ showToast('通信エラー: '+e.message); return; }
+  if(dup){
     document.getElementById('sv-reg-id').classList.add('err');
     document.getElementById('sv-reg-id-err').textContent='このIDは既に使われています';
     document.getElementById('sv-reg-id-err').classList.add('visible');
     return;
   }
   const newUser={id,pw,role:svRegRole,nickname,myClassName,classCode};
-  users.push(newUser);
-  svSaveUsers(users);
+  try{ await svInsertUser(newUser); }catch(e){ showToast('登録エラー: '+e.message); return; }
   svLoginSuccess(newUser);
   showToast('アカウントを作成してログインしました');
 }
@@ -1630,6 +1769,7 @@ function svLoginSuccess(user){
   document.getElementById('sv-login-screen').classList.remove('visible');
   document.getElementById('sv-register-screen').classList.remove('visible');
   document.getElementById('sv-main').style.display='block';
+  svStartPoll();
   const disp=user.nickname||user.id;
   document.getElementById('sv-user-avatar').textContent=disp.charAt(0).toUpperCase();
   document.getElementById('sv-user-name').textContent=disp+(user.role==='teacher'?' (先生)':'')+(user.myClassName?` [${user.myClassName}]`:'');
@@ -1644,6 +1784,7 @@ function svLoginSuccess(user){
   }
 }
 function svDoLogout(){
+  svStopPoll();
   svCurrentUser=null;
   document.getElementById('sv-main').style.display='none';
   goToTop();
@@ -1655,12 +1796,8 @@ async function svRenderStudent(){
   el.innerHTML='<div class="empty-state" style="padding:40px">読み込み中...</div>';
   let surveys;
   try{ surveys=await svSurveysRemote(); }catch(e){ el.innerHTML='<div class="empty-state">通信エラー</div>'; return; }
-  const active=surveys.find(s=>{
-    if(!s.active) return false;
-    const tc=s.target_codes||s.targetCodes||[];
-    if(!tc.length) return true;
-    return tc.includes(svCurrentUser.classCode||'');
-  });
+  const active=svPickActive(surveys);
+  svRenderedKey=active?active.id:'none';
   if(!active){
     el.innerHTML='<div class="empty-state" style="padding:40px">現在アンケートはありません<br><span style="font-size:12px;margin-top:6px;display:block">先生がアンケートを作成すると表示されます</span></div>';
     return;
@@ -1670,14 +1807,14 @@ async function svRenderStudent(){
   el.innerHTML=`
     <div class="survey-card" style="max-width:600px;margin:0 auto">
       <div style="font-size:11px;font-weight:500;letter-spacing:.06em;color:var(--text3);text-transform:uppercase;margin-bottom:8px">📋 アンケート実施中</div>
-      <div style="font-size:17px;font-weight:700;margin-bottom:4px;line-height:1.5">${active.title}</div>
-      <div style="font-size:12px;color:var(--text3);margin-bottom:20px">作成: ${active.createdAt}</div>
-      ${myResp?`<div style="background:var(--green-bg);border:1.5px solid var(--green);border-radius:8px;padding:12px 16px;margin-bottom:16px;font-size:13px;color:var(--green)">✅ 回答済み：<strong>${myResp.chosen_option||myResp.chosenOption}</strong> に投票しました。変更もできます。</div>`:''}
+      <div style="font-size:17px;font-weight:700;margin-bottom:4px;line-height:1.5">${esc(active.title)}</div>
+      <div style="font-size:12px;color:var(--text3);margin-bottom:20px">作成: ${svDateLabel(active)}</div>
+      ${myResp?`<div style="background:var(--green-bg);border:1.5px solid var(--green);border-radius:8px;padding:12px 16px;margin-bottom:16px;font-size:13px;color:var(--green)">✅ 回答済み：<strong>${esc(myResp.chosen_option||myResp.chosenOption)}</strong> に投票しました。変更もできます。</div>`:''}
       <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:16px">
         ${opts.map(opt=>`
           <label class="survey-option${myResp&&(myResp.chosenOption||myResp.chosen_option)===opt?' selected':''}">
-            <input type="radio" name="sv-opt" value="${opt}" ${myResp&&(myResp.chosenOption||myResp.chosen_option)===opt?'checked':''} style="display:none">
-            <span style="font-size:14px;font-weight:500">${opt}</span>
+            <input type="radio" name="sv-opt" value="${esc(opt)}" ${myResp&&(myResp.chosenOption||myResp.chosen_option)===opt?'checked':''} style="display:none">
+            <span style="font-size:14px;font-weight:500">${esc(opt)}</span>
           </label>`).join('')}
       </div>
       <button class="submit-btn" onclick="svSubmitAnswer('${active.id}','${svCurrentUser.myClassName||''}')">${myResp?'回答を変更する':'投票する'}</button>
@@ -1704,7 +1841,6 @@ async function svSubmitAnswer(surveyId, myClassName){
 // ── 先生：アンケート管理画面 ──
 async function svRenderTeacher(){
   const el=document.getElementById('sv-teacher-view');
-  const surveys=svSurveys();
   const optionsList=DEFAULT_STOCKS.map(s=>s.name);
   el.innerHTML=`
     <div style="max-width:700px;margin:0 auto">
@@ -1761,13 +1897,22 @@ async function svCreateSurvey(){
   if(!q){ showToast('質問文を入力してください'); return; }
   const opts=[...document.querySelectorAll('.sv-opt-input')].map(el=>el.value.trim()).filter(v=>v);
   if(opts.length<2){ showToast('選択肢を2つ以上入力してください'); return; }
-  const surveys=svSurveys();
-  const _svs=svSurveys();
-  _svs.forEach(s=>s.active=false);
-  _svs.push({ id:'sv_'+Date.now(), title:q, options:opts, active:true, createdAt:now2() });
-  svSaveSurveys(_svs);
-  showToast('アンケートを開始しました');
+  const tcRaw=document.getElementById('sv-target-codes')?.value||'';
+  const targetCodes=tcRaw.split(/[,、，\s]+/).map(v=>v.trim()).filter(Boolean);
+  const survey={ id:'sv_'+Date.now(), title:q, options:opts, active:true, target_codes:targetCodes, created_at:new Date().toISOString() };
+  try{ await svSaveSurveyRemote(survey); }catch(e){ showToast('エラー: '+e.message); return; }
+  showToast('アンケートを配信しました');
   svRenderTeacher();
+}
+async function svToggleActive(svId, makeActive){
+  try{
+    if(makeActive){
+      const rows=await supaFetch('surveys?id=eq.'+enc(svId));
+      if(rows&&rows.length) await svDeactivateOverlapping(rows[0].target_codes||[], svId);
+    }
+    await supaFetch('surveys?id=eq.'+enc(svId),'PATCH',{active:makeActive});
+    await svRenderSurveyList();
+  }catch(e){ showToast('エラー: '+e.message); }
 }
 async function svDeleteSurvey(svId){
   try{
@@ -1779,15 +1924,18 @@ async function svDeleteSurvey(svId){
 async function svRenderSurveyList(){
   const el=document.getElementById('sv-survey-list');
   if(!el) return;
-  const surveys=svSurveys();
-  const _surveys=svSurveys();
-  if(!_surveys.length){ el.innerHTML='<div class="empty-state" style="padding:20px">まだアンケートはありません</div>'; return; }
-  el.innerHTML=_surveys.map(sv=>{
-    const resps=svLoadAllResp(sv.id);
+  let surveys, allResps=[];
+  try{
+    surveys=await svSurveysRemote();
+    if(surveys.length) allResps=await supaFetch('survey_responses?survey_id=in.('+surveys.map(s=>enc(s.id)).join(',')+')')||[];
+  }catch(e){ el.innerHTML='<div class="empty-state" style="padding:20px">通信エラー（再読み込みしてください）</div>'; return; }
+  if(!surveys.length){ el.innerHTML='<div class="empty-state" style="padding:20px">まだアンケートはありません</div>'; return; }
+  el.innerHTML=surveys.map(sv=>{
+    const resps=allResps.filter(r=>r.survey_id===sv.id);
     const total=resps.length;
     const svOpts=sv.options||[];
     const outside=svOpts.map(opt=>{
-      const v=resps.filter(r=>(r.chosen_option||r.chosenOption)===opt&&(r.my_class_name||r.myClassName)&&(r.my_class_name||r.myClassName)!==opt).length;
+      const v=resps.filter(r=>r.chosen_option===opt&&r.my_class_name&&r.my_class_name!==opt).length;
       return {opt,v};
     }).sort((a,b)=>b.v-a.v);
     const maxV=Math.max(...outside.map(o=>o.v),1);
@@ -1796,16 +1944,19 @@ async function svRenderSurveyList(){
       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:10px">
         <div>
           ${sv.active?'<span style="font-size:11px;background:var(--accent);color:#fff;border-radius:4px;padding:2px 7px;font-weight:500;margin-right:6px">実施中</span>':''}
-          <span style="font-size:14px;font-weight:600">${sv.title}</span>
-          <div style="font-size:11px;color:var(--text3);margin-top:3px">回答 ${total}件 ／ 作成: ${sv.createdAt}${tc.length?` ／ 対象: ${tc.join(', ')}`:'　（全クラス）'}</div>
+          <span style="font-size:14px;font-weight:600">${esc(sv.title)}</span>
+          <div style="font-size:11px;color:var(--text3);margin-top:3px">回答 ${total}件 ／ 作成: ${svDateLabel(sv)}${tc.length?` ／ 対象: ${esc(tc.join(', '))}`:'　（全クラス）'}</div>
         </div>
-        <button class="del-btn" onclick="svDeleteSurvey('${sv.id}')">×</button>
+        <div style="display:flex;gap:6px;flex-shrink:0">
+          <button class="add-btn" style="font-size:11px;padding:3px 8px" onclick="svToggleActive('${esc(sv.id)}',${!sv.active})">${sv.active?'終了':'再開'}</button>
+          <button class="del-btn" onclick="svDeleteSurvey('${esc(sv.id)}')">×</button>
+        </div>
       </div>
       ${total>0?`
         <div style="font-size:11px;font-weight:500;color:var(--text2);text-transform:uppercase;letter-spacing:.04em;margin-bottom:8px">自クラス以外からの得票数</div>
         ${outside.map(o=>`
           <div class="result-bar-row">
-            <span style="font-size:12px;width:80px;flex-shrink:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${o.opt}</span>
+            <span style="font-size:12px;width:80px;flex-shrink:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(o.opt)}</span>
             <div class="result-bar-track"><div class="result-bar-fill" style="width:${Math.round(o.v/maxV*100)}%"></div></div>
             <div class="result-bar-count">${o.v}票</div>
           </div>`).join('')}
@@ -1816,10 +1967,10 @@ async function svRenderSurveyList(){
 
 // ── クラスマーケット先生：アンケート結果を読み込む ──
 async function loadSurveyIntoEvent(){
-  const surveys=svSurveys();
   let _svList;
   try{ _svList=await svSurveysRemote(); }catch(e){ showToast('通信エラー'); return; }
-  const active=_svList.find(s=>s.active)||_svList[_svList.length-1];
+  const mine=_svList.filter(s=>(s.target_codes||[]).includes(currentClassCode));
+  const active=mine.find(s=>s.active)||_svList.find(s=>s.active)||mine[0]||_svList[0];
   if(!active){ showToast('アンケートデータが見つかりません'); return; }
   let resps;
   try{ resps=await svLoadAllRespRemote(active.id); }catch(e){ showToast('通信エラー'); return; }
@@ -1838,6 +1989,7 @@ async function loadSurveyIntoEvent(){
   // イベント名にアンケートタイトルを設定
   const nameEl=document.getElementById('all-ev-name');
   if(nameEl) nameEl.value=`【アンケート】${active.title}`;
+  saveTeacherState();
   showToast(`「${active.title}」の結果を順位に反映しました`);
 }
 
@@ -1852,9 +2004,10 @@ async function supaFetch(path, method='GET', body=null){
     'Authorization': 'Bearer ' + SUPA_KEY,
     'Content-Type': 'application/json'
   };
-  if(method==='POST') headers['Prefer'] = 'return=representation';
+  // on_conflict 付きのPOSTは upsert（重複時は上書き）にする。これが無いと「回答を変更」が409エラーになる
+  if(method==='POST') headers['Prefer'] = (path.includes('on_conflict=') ? 'resolution=merge-duplicates,' : '') + 'return=representation';
   if(method==='PATCH') headers['Prefer'] = 'return=representation';
-  const opts = { method, headers };
+  const opts = { method, headers, cache:'no-store' };
   if(body) opts.body = JSON.stringify(body);
   const res = await fetch(SUPA_URL + '/rest/v1/' + path, opts);
   if(!res.ok){
@@ -1869,11 +2022,19 @@ async function supaFetch(path, method='GET', body=null){
 async function svSurveysRemote(){
   return await supaFetch('surveys?order=created_at.desc') || [];
 }
+async function svDeactivateOverlapping(targetCodes, exceptId){
+  // 同じ対象クラスに向けた実施中アンケートだけを終了（他クラス宛ては止めない）
+  const actives=await supaFetch('surveys?active=eq.true&select=id,target_codes')||[];
+  const ids=actives.filter(s=>{
+    if(s.id===exceptId) return false;
+    const t=s.target_codes||[];
+    return !targetCodes.length||!t.length||t.some(c=>targetCodes.includes(c));
+  }).map(s=>s.id);
+  if(ids.length) await supaFetch('surveys?id=in.('+ids.map(enc).join(',')+')','PATCH',{active:false});
+}
 async function svSaveSurveyRemote(survey){
-  // active=trueにする前に全てfalseに
-  await supaFetch('surveys?id=neq.' + survey.id, 'PATCH', {active: false});
-  // upsert
-  await supaFetch('surveys', 'POST', survey);
+  await svDeactivateOverlapping(survey.target_codes||[], survey.id);
+  await supaFetch('surveys','POST',survey);
 }
 async function svSetAllInactive(){
   await supaFetch('surveys', 'PATCH', {active: false});
